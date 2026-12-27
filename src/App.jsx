@@ -1,14 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  PRODUCTS,
-  NODES,
-  STORE_META,
+  SAMPLE_HOME_MAP,
+  DEMO_STORE_MAP,
+  createBlankHomeMap,
+  getStartNode,
+  getNodeById,
+  getFurnitureById,
   findShortestPath,
   getStepInstruction,
 } from './storeData';
+import {
+  loadSavedMaps,
+  persistSavedMaps,
+  loadActiveMapId,
+  persistActiveMapId,
+} from './utils/mapStorage';
 import VirtualStoreScene from './components/VirtualStoreScene';
 import CameraBackdrop from './components/CameraBackdrop';
 import MiniMap from './components/MiniMap';
+import RoomMapper from './components/RoomMapper';
 import {
   SearchIcon,
   ArrowUpIcon,
@@ -23,16 +33,17 @@ import {
   CompassIcon,
   CloseIcon,
   MapPinIcon,
+  MapIcon,
   ClipboardCheckIcon,
   PlusIcon,
   MinusIcon,
 } from './components/Icons';
 
 const SCAN_STAGES = [
-  { threshold: 0, label: 'Detecting walls & floor planes...' },
+  { threshold: 0, label: 'Detecting floor & wall planes...' },
   { threshold: 36, label: 'Locking spatial anchor points...' },
-  { threshold: 72, label: 'Aligning rack geometry & nodes...' },
-  { threshold: 94, label: 'Base map synced' },
+  { threshold: 72, label: 'Syncing room layout & items...' },
+  { threshold: 94, label: 'Room map synced' },
 ];
 
 const ANCHOR_POINTS = [
@@ -44,8 +55,6 @@ const ANCHOR_POINTS = [
   { left: '54%', top: '20%', showAt: 82 },
 ];
 
-const CATEGORY_FILTERS = ['All', 'Soaps', 'Biscuits', 'Groceries'];
-
 function renderDirectionIcon(phase, direction) {
   if (phase === 'arrived' || direction === 'arrived') return <CheckCircleIcon size={21} />;
   if (direction === 'left') return <ArrowLeftTurnIcon size={21} />;
@@ -53,18 +62,49 @@ function renderDirectionIcon(phase, direction) {
   return <ArrowUpIcon size={21} />;
 }
 
+function loadInitialMaps() {
+  const saved = loadSavedMaps();
+  if (saved.length > 0) return saved;
+  return [{ ...SAMPLE_HOME_MAP }];
+}
+
 export default function App() {
-  // 4 core phases: 'welcome' | 'scan' | 'nav' | 'arrived'
+  // Persisted user maps (starts with editable My House sample)
+  const [userMaps, setUserMaps] = useState(loadInitialMaps);
+  const [activeMapId, setActiveMapId] = useState(() => {
+    const savedId = loadActiveMapId();
+    const initial = loadInitialMaps();
+    if (savedId === DEMO_STORE_MAP.id) return DEMO_STORE_MAP.id;
+    if (initial.some((m) => m.id === savedId)) return savedId;
+    return initial[0].id;
+  });
+
+  // Core UI phases: 'welcome' | 'map' | 'scan' | 'nav' | 'arrived'
   const [phase, setPhase] = useState('welcome');
+
+  // All selectable maps in switcher (user maps + built-in Store Demo)
+  const allMaps = useMemo(() => [...userMaps, DEMO_STORE_MAP], [userMaps]);
+  const activeMap = useMemo(
+    () => allMaps.find((m) => m.id === activeMapId) || userMaps[0] || DEMO_STORE_MAP,
+    [allMaps, activeMapId, userMaps]
+  );
+
+  // Persist user maps & active map ID automatically
+  useEffect(() => {
+    persistSavedMaps(userMaps);
+  }, [userMaps]);
+
+  useEffect(() => {
+    persistActiveMapId(activeMapId);
+  }, [activeMapId]);
 
   // Search & selection
   const [query, setQuery] = useState('');
-  const [activeCategory, setActiveCategory] = useState('All');
-  const [selectedProductId, setSelectedProductId] = useState(PRODUCTS[0].id);
+  const [selectedProductId, setSelectedProductId] = useState('');
 
   // Navigation & BFS path state
-  const [currentNodeId, setCurrentNodeId] = useState('entrance');
-  const [path, setPath] = useState(['entrance']);
+  const [currentNodeId, setCurrentNodeId] = useState(() => getStartNode(activeMap).id);
+  const [path, setPath] = useState(() => [getStartNode(activeMap).id]);
   const [pathIndex, setPathIndex] = useState(0);
   const [headingYaw, setHeadingYaw] = useState(0);
   const [recenterToken, setRecenterToken] = useState(0);
@@ -72,45 +112,45 @@ export default function App() {
   // Camera / AR mode state
   const [arOverlay, setArOverlay] = useState(false);
   const [useDemoRoom, setUseDemoRoom] = useState(false);
-  const [cameraStatus, setCameraStatus] = useState('idle'); // 'idle' | 'requesting' | 'live' | 'denied' | 'unavailable' | 'demo'
+  const [cameraStatus, setCameraStatus] = useState('idle');
 
-  // Scan progress (0 -> 100 over ~3 seconds)
+  // Scan progress
   const [scanProgress, setScanProgress] = useState(0);
 
-  // Shelf Discovery & Inventory Check simulation
+  // Inventory Check & Found modal
   const [inventoryCheckOpen, setInventoryCheckOpen] = useState(false);
-  const [inventoryCount, setInventoryCount] = useState(PRODUCTS[0].visionPredicted);
+  const [inventoryCount, setInventoryCount] = useState(1);
   const [inventorySavedMsg, setInventorySavedMsg] = useState('');
   const [foundModalOpen, setFoundModalOpen] = useState(false);
 
-  // Direct DOM refs for 60fps 3D-tracked bounding box without React re-render lag
   const bboxRef = useRef(null);
   const unitDotsRef = useRef([]);
 
+  // Resolve selected product safely for active map
+  const products = useMemo(() => activeMap.products || [], [activeMap]);
   const selectedProduct = useMemo(
-    () => PRODUCTS.find((p) => p.id === selectedProductId) || PRODUCTS[0],
-    [selectedProductId]
+    () => products.find((p) => p.id === selectedProductId) || products[0] || null,
+    [products, selectedProductId]
   );
 
   const filteredProducts = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return PRODUCTS.filter((p) => {
-      const matchesCat =
-        activeCategory === 'All' ||
-        p.category.toLowerCase().includes(activeCategory.toLowerCase());
-      const matchesQ =
-        !q ||
+    return products.filter((p) => {
+      if (!q) return true;
+      const furn = getFurnitureById(activeMap, p.furnitureId);
+      const node = getNodeById(activeMap, p.nodeId);
+      return (
         p.name.toLowerCase().includes(q) ||
-        p.category.toLowerCase().includes(q) ||
-        p.aisle.toLowerCase().includes(q) ||
-        p.rack.toLowerCase().includes(q);
-      return matchesCat && matchesQ;
+        (p.category || '').toLowerCase().includes(q) ||
+        (furn?.label || '').toLowerCase().includes(q) ||
+        (node?.label || '').toLowerCase().includes(q)
+      );
     });
-  }, [query, activeCategory]);
+  }, [products, query, activeMap]);
 
   const instruction = useMemo(
-    () => getStepInstruction(path, pathIndex, selectedProduct),
-    [path, pathIndex, selectedProduct]
+    () => getStepInstruction(activeMap, path, pathIndex, selectedProduct),
+    [activeMap, path, pathIndex, selectedProduct]
   );
 
   const scanStageText = useMemo(() => {
@@ -121,40 +161,84 @@ export default function App() {
     return label;
   }, [scanProgress]);
 
+  // Switch active map cleanly
+  const handleSelectMap = (id) => {
+    const nextMap = allMaps.find((m) => m.id === id);
+    if (!nextMap) return;
+    setActiveMapId(id);
+    const startId = getStartNode(nextMap).id;
+    setCurrentNodeId(startId);
+    setPath([startId]);
+    setPathIndex(0);
+    setSelectedProductId(nextMap.products?.[0]?.id || '');
+    setQuery('');
+  };
+
+  // Update active map in mapper (clones Store Demo automatically if edited)
+  const handleMapChange = (updatedMap) => {
+    if (activeMapId === DEMO_STORE_MAP.id) {
+      const cloned = { ...updatedMap, id: `custom_${Date.now().toString(36)}`, name: `${updatedMap.name} (Copy)` };
+      setUserMaps((prev) => [cloned, ...prev]);
+      setActiveMapId(cloned.id);
+      return;
+    }
+    setUserMaps((prev) => {
+      const exists = prev.some((m) => m.id === updatedMap.id);
+      if (exists) return prev.map((m) => (m.id === updatedMap.id ? updatedMap : m));
+      return [updatedMap, ...prev];
+    });
+    setActiveMapId(updatedMap.id);
+  };
+
+  const handleCreateNewMap = (blankMap) => {
+    setUserMaps((prev) => [blankMap, ...prev]);
+    setActiveMapId(blankMap.id);
+    setCurrentNodeId(getStartNode(blankMap).id);
+    setPath([getStartNode(blankMap).id]);
+    setPathIndex(0);
+    setSelectedProductId('');
+  };
+
   const startNavigation = useCallback(
     (product) => {
-      const nextPath = findShortestPath(currentNodeId, product.nodeId);
+      if (!product) return;
+      const startId = getNodeById(activeMap, currentNodeId)
+        ? currentNodeId
+        : getStartNode(activeMap).id;
+      const nextPath = findShortestPath(activeMap, startId, product.nodeId);
+      setCurrentNodeId(startId);
       setPath(nextPath);
       setPathIndex(0);
       setInventoryCheckOpen(false);
       setInventorySavedMsg('');
-      setInventoryCount(product.visionPredicted);
+      setInventoryCount(product.visionPredicted ?? product.stock ?? 1);
       setFoundModalOpen(false);
 
-      if (nextPath.length <= 1) {
+      if (nextPath.length <= 1 && startId === product.nodeId) {
         setPhase('arrived');
       } else {
         setPhase('nav');
       }
     },
-    [currentNodeId]
+    [activeMap, currentNodeId]
   );
 
-  // Begin room scan phase when clicking "Find in Store"
   const handleFindInStore = () => {
-    if (!selectedProduct) return;
+    if (!selectedProduct) {
+      setPhase('map');
+      return;
+    }
     setScanProgress(0);
     setFoundModalOpen(false);
     setInventoryCheckOpen(false);
     setInventorySavedMsg('');
-    setInventoryCount(selectedProduct.visionPredicted);
+    setInventoryCount(selectedProduct.visionPredicted ?? selectedProduct.stock ?? 1);
     setPhase('scan');
   };
 
-  // Run 0% -> 100% spatial anchor scan timer (~3 seconds)
+  // Run 0% -> 100% spatial anchor scan timer (~3s)
   useEffect(() => {
     if (phase !== 'scan') return undefined;
-
     const durationMs = 3000;
     const start = performance.now();
     let raf = 0;
@@ -163,9 +247,7 @@ export default function App() {
       const pct = Math.min(100, ((now - start) / durationMs) * 100);
       setScanProgress(pct);
       if (pct >= 100) {
-        setTimeout(() => {
-          startNavigation(selectedProduct);
-        }, 260);
+        setTimeout(() => startNavigation(selectedProduct), 240);
         return;
       }
       raf = requestAnimationFrame(tick);
@@ -175,7 +257,6 @@ export default function App() {
     return () => cancelAnimationFrame(raf);
   }, [phase, selectedProduct, startNavigation]);
 
-  // If camera permission denied or unavailable, automatically switch to Demo Room Background
   const handleCameraStatus = useCallback((status) => {
     setCameraStatus(status);
     if (status === 'denied' || status === 'unavailable') {
@@ -183,17 +264,14 @@ export default function App() {
     }
   }, []);
 
-  // Step-by-step Street View controls
   const handleNextStep = () => {
     if (pathIndex >= path.length - 1) return;
     const nextIdx = pathIndex + 1;
-    const nextNodeId = path[nextIdx];
     setPathIndex(nextIdx);
-    setCurrentNodeId(nextNodeId);
-
+    setCurrentNodeId(path[nextIdx]);
     if (nextIdx >= path.length - 1) {
       setPhase('arrived');
-      setInventoryCount(selectedProduct.visionPredicted);
+      setInventoryCount(selectedProduct?.visionPredicted ?? selectedProduct?.stock ?? 1);
       setInventorySavedMsg('');
     }
   };
@@ -209,11 +287,11 @@ export default function App() {
     }
   };
 
-  // Jump directly to a tapped node on the 2D minimap
   const handleMinimapNodeClick = (nodeId) => {
     if (phase !== 'nav' && phase !== 'arrived') return;
     setCurrentNodeId(nodeId);
-    const updatedPath = findShortestPath(nodeId, selectedProduct.nodeId);
+    if (!selectedProduct) return;
+    const updatedPath = findShortestPath(activeMap, nodeId, selectedProduct.nodeId);
     setPath(updatedPath);
     setPathIndex(0);
     if (nodeId === selectedProduct.nodeId) {
@@ -224,7 +302,6 @@ export default function App() {
     }
   };
 
-  // Update 3D-tracked shelf bounding box directly on DOM for smooth 60fps lock
   const handleTargetBoxUpdate = useCallback((box) => {
     const el = bboxRef.current;
     if (!el) return;
@@ -254,11 +331,28 @@ export default function App() {
   }, []);
 
   const handleConfirmInventory = (status) => {
+    const predicted = selectedProduct?.visionPredicted ?? selectedProduct?.stock ?? 1;
     if (status === 'ok') {
-      setInventorySavedMsg(`Verified ${selectedProduct.visionPredicted} units · Synced to store demo`);
-      setInventoryCount(selectedProduct.visionPredicted);
+      setInventorySavedMsg(`Verified ${predicted} units · Saved locally`);
+      setInventoryCount(predicted);
     } else {
-      setInventorySavedMsg(`Override saved: ${inventoryCount} units (was ${selectedProduct.visionPredicted})`);
+      setInventorySavedMsg(`Updated count to ${inventoryCount} units`);
+      if (selectedProduct && activeMapId !== DEMO_STORE_MAP.id) {
+        setUserMaps((prev) =>
+          prev.map((m) =>
+            m.id !== activeMapId
+              ? m
+              : {
+                  ...m,
+                  products: m.products.map((p) =>
+                    p.id === selectedProduct.id
+                      ? { ...p, stock: inventoryCount, visionPredicted: inventoryCount }
+                      : p
+                  ),
+                }
+          )
+        );
+      }
     }
   };
 
@@ -270,37 +364,69 @@ export default function App() {
   };
 
   const showCameraBackdrop = phase === 'scan' || (arOverlay && (phase === 'nav' || phase === 'arrived'));
-  const currentNode = NODES[currentNodeId] || NODES.entrance;
+  const currentNode = getNodeById(activeMap, currentNodeId) || getStartNode(activeMap);
+  const selectedFurn = getFurnitureById(activeMap, selectedProduct?.furnitureId);
+  const destNode = getNodeById(activeMap, selectedProduct?.nodeId);
+  const referencePhoto = selectedProduct?.photo || destNode?.photo || null;
 
   return (
     <main className="app-shell">
-      {/* Live Camera or Simulated Supermarket Room Backdrop */}
+      {/* Live Camera or Simulated Backdrop */}
       <CameraBackdrop
         active={showCameraBackdrop}
         useDemoRoom={useDemoRoom}
         onStatusChange={handleCameraStatus}
       />
 
-      {/* Lightweight Three.js Virtual Supermarket Scene */}
-      <VirtualStoreScene
-        phase={phase}
-        arOverlay={arOverlay && phase !== 'welcome'}
-        currentNodeId={currentNodeId}
-        path={path}
-        pathIndex={pathIndex}
-        targetProduct={selectedProduct}
-        recenterToken={recenterToken}
-        inventoryCheckActive={phase === 'arrived' && inventoryCheckOpen}
-        onHeadingChange={setHeadingYaw}
-        onTargetBoxUpdate={handleTargetBoxUpdate}
-        onInventoryBoxesUpdate={handleInventoryBoxesUpdate}
-      />
+      {/* Dynamic Three.js Scene (hidden only while editing 2D blueprint to keep mobile smooth) */}
+      {phase !== 'map' && (
+        <VirtualStoreScene
+          mapData={activeMap}
+          phase={phase}
+          arOverlay={arOverlay && phase !== 'welcome'}
+          currentNodeId={currentNodeId}
+          path={path}
+          pathIndex={pathIndex}
+          targetProduct={selectedProduct}
+          recenterToken={recenterToken}
+          inventoryCheckActive={phase === 'arrived' && inventoryCheckOpen}
+          onHeadingChange={setHeadingYaw}
+          onTargetBoxUpdate={handleTargetBoxUpdate}
+          onInventoryBoxesUpdate={handleInventoryBoxesUpdate}
+        />
+      )}
+
+      {/* ============================
+          STATE 0: MAP MY HOUSE STUDIO
+          ============================ */}
+      {phase === 'map' && (
+        <RoomMapper
+          mapData={activeMap}
+          onChangeMap={handleMapChange}
+          onBack={handleBackToSearch}
+          onCreateNewMap={handleCreateNewMap}
+          onSimulate={() => {
+            const startId = getStartNode(activeMap).id;
+            setCurrentNodeId(startId);
+            if (activeMap.products?.length > 0) {
+              const target = selectedProduct || activeMap.products[0];
+              setSelectedProductId(target.id);
+              const nextPath = findShortestPath(activeMap, startId, target.nodeId);
+              setPath(nextPath);
+              setPathIndex(0);
+              setPhase(nextPath.length <= 1 && startId === target.nodeId ? 'arrived' : 'nav');
+            } else {
+              setPhase('welcome');
+            }
+          }}
+        />
+      )}
 
       {/* ============================
           STATE 1: WELCOME & SEARCH
           ============================ */}
       {phase === 'welcome' && (
-        <section className="welcome-overlay" aria-label="Welcome and product search">
+        <section className="welcome-overlay" aria-label="Home mapper and item search">
           <div className="welcome-card glass-panel">
             <div className="brand-row">
               <div className="brand-mark-group">
@@ -308,20 +434,48 @@ export default function App() {
                   <ScanBoxIcon size={20} />
                 </div>
                 <div>
-                  <h1 className="brand-title">HyperVision Nav</h1>
-                  <p className="brand-subtitle">{STORE_META.name} · Spatial Prototype</p>
+                  <h1 className="brand-title">HyperVision Room Nav</h1>
+                  <p className="brand-subtitle">Map your house · Pin items · Navigate 3D</p>
                 </div>
               </div>
               <span className="loc-chip">{currentNode.shortLabel}</span>
             </div>
 
+            {/* Map Switcher + Edit Map CTA */}
+            <div className="map-switcher-row">
+              <select
+                id="map-selector"
+                className="map-select"
+                value={activeMap.id}
+                onChange={(e) => handleSelectMap(e.target.value)}
+                aria-label="Choose room or house map"
+              >
+                {allMaps.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name} ({m.products?.length || 0} items)
+                  </option>
+                ))}
+              </select>
+
+              <button
+                id="btn-open-mapper"
+                type="button"
+                className="btn-edit-map"
+                onClick={() => setPhase('map')}
+              >
+                <MapIcon size={15} />
+                <span>Map House</span>
+              </button>
+            </div>
+
+            {/* Quick Start New Empty Room */}
             <div className="search-box">
               <SearchIcon size={17} />
               <input
                 id="product-search-input"
                 type="text"
                 className="search-input"
-                placeholder="Search soaps, biscuits, salt..."
+                placeholder="Search items in this map..."
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 autoComplete="off"
@@ -338,28 +492,25 @@ export default function App() {
               )}
             </div>
 
-            <div className="filter-chips" role="tablist" aria-label="Product categories">
-              {CATEGORY_FILTERS.map((cat) => (
-                <button
-                  key={cat}
-                  id={`filter-${cat.toLowerCase()}`}
-                  type="button"
-                  role="tab"
-                  aria-selected={activeCategory === cat}
-                  className={`filter-chip ${activeCategory === cat ? 'active' : ''}`}
-                  onClick={() => setActiveCategory(cat)}
-                >
-                  {cat}
-                </button>
-              ))}
-            </div>
-
-            <div className="product-list" role="listbox" aria-label="Supermarket products">
+            <div className="product-list" role="listbox" aria-label="Pinned items">
               {filteredProducts.length === 0 ? (
-                <div className="empty-search">No products match "{query}".</div>
+                <div className="empty-search">
+                  {products.length === 0 ? (
+                    <>
+                      <p style={{ marginBottom: 10 }}>No items pinned in this room yet.</p>
+                      <button type="button" className="btn-secondary" onClick={() => setPhase('map')}>
+                        Open Map Builder to Pin Items
+                      </button>
+                    </>
+                  ) : (
+                    `No items match "${query}".`
+                  )}
+                </div>
               ) : (
                 filteredProducts.map((product) => {
-                  const isSelected = product.id === selectedProduct.id;
+                  const isSelected = selectedProduct?.id === product.id;
+                  const furn = getFurnitureById(activeMap, product.furnitureId);
+                  const node = getNodeById(activeMap, product.nodeId);
                   return (
                     <button
                       key={product.id}
@@ -372,37 +523,37 @@ export default function App() {
                     >
                       <div
                         className="product-swatch"
-                        style={{ backgroundColor: product.color }}
+                        style={{ backgroundColor: product.color || '#e6f4f1' }}
                         aria-hidden="true"
                       >
                         <div
                           className="product-swatch-band"
-                          style={{ backgroundColor: product.bandColor }}
+                          style={{ backgroundColor: product.bandColor || '#0e7490' }}
                         />
                         <span
                           className="product-swatch-label"
                           style={{
-                            color: product.color === '#451a03' ? '#fef3c7' : '#0f172a',
+                            color: product.color === '#451a03' || product.color === '#1e293b' ? '#f8fafc' : '#0f172a',
                           }}
                         >
-                          {product.rack.replace('Rack ', '')}
+                          {(furn?.label || node?.shortLabel || 'PIN').slice(0, 4).toUpperCase()}
                         </span>
                       </div>
 
                       <div className="product-info">
                         <div className="product-name">{product.name}</div>
                         <div className="product-meta">
-                          <span>{product.aisle}</span>
+                          <span>{furn ? furn.label : node?.shortLabel || 'Spot'}</span>
                           <span>·</span>
-                          <span>{product.rack}</span>
-                          <span>·</span>
-                          <span>{product.slot}</span>
+                          <span>{product.shelf || 'Surface'}</span>
                         </div>
                       </div>
 
                       <div className="product-price-col">
-                        <div className="product-price">₹{product.price}</div>
-                        <div className="product-stock">{product.stock} in stock</div>
+                        <div className="product-price">
+                          {product.price > 0 ? `₹${product.price}` : 'Home'}
+                        </div>
+                        <div className="product-stock">{product.stock ?? 1} qty</div>
                       </div>
                     </button>
                   );
@@ -410,16 +561,35 @@ export default function App() {
               )}
             </div>
 
-            <button
-              id="btn-find-in-store"
-              type="button"
-              className="btn-primary"
-              disabled={!selectedProduct}
-              onClick={handleFindInStore}
-            >
-              <MapPinIcon size={18} />
-              <span>Find in Store · {selectedProduct.rack}</span>
-            </button>
+            <div className="welcome-cta-row">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  const blank = createBlankHomeMap('My Room');
+                  handleCreateNewMap(blank);
+                  setPhase('map');
+                }}
+              >
+                <PlusIcon size={15} />
+                <span>New Room</span>
+              </button>
+
+              <button
+                id="btn-find-in-store"
+                type="button"
+                className="btn-primary"
+                disabled={!selectedProduct}
+                onClick={handleFindInStore}
+              >
+                <MapPinIcon size={18} />
+                <span>
+                  {selectedProduct
+                    ? `Navigate · ${selectedFurn ? selectedFurn.label.slice(0, 12) : destNode?.shortLabel || 'Spot'}`
+                    : 'Add Item First'}
+                </span>
+              </button>
+            </div>
           </div>
         </section>
       )}
@@ -441,11 +611,7 @@ export default function App() {
               </span>
             </div>
 
-            <button
-              type="button"
-              className="btn-ghost-toggle"
-              onClick={handleBackToSearch}
-            >
+            <button type="button" className="btn-ghost-toggle" onClick={handleBackToSearch}>
               <CloseIcon size={14} />
               Cancel
             </button>
@@ -479,10 +645,7 @@ export default function App() {
               <span className="scan-pct">{Math.round(scanProgress)}%</span>
             </div>
             <div className="progress-track">
-              <div
-                className="progress-fill"
-                style={{ width: `${Math.min(100, scanProgress)}%` }}
-              />
+              <div className="progress-fill" style={{ width: `${Math.min(100, scanProgress)}%` }} />
             </div>
 
             <div className="scan-actions">
@@ -511,7 +674,7 @@ export default function App() {
       {/* =================================================
           STATE 4: 3D-TRACKED SHELF BOUNDING BOX OVERLAY
           ================================================= */}
-      {phase === 'arrived' && (
+      {phase === 'arrived' && selectedProduct && (
         <div className="vision-overlay-layer" aria-hidden="true">
           <div ref={bboxRef} className="vision-bbox" style={{ opacity: 0 }}>
             <span className="vision-bbox-corner tl" />
@@ -520,13 +683,14 @@ export default function App() {
             <span className="vision-bbox-corner br" />
             <div className="vision-bbox-tag">
               <span className="vision-tag-name">{selectedProduct.name}</span>
-              <span className="vision-tag-price">₹{selectedProduct.price}</span>
+              {selectedProduct.price > 0 && (
+                <span className="vision-tag-price">₹{selectedProduct.price}</span>
+              )}
             </div>
           </div>
 
-          {/* Individual simulated detected unit markers during Inventory Check */}
           {inventoryCheckOpen &&
-            [0, 1, 2, 3, 4].map((idx) => (
+            [0, 1, 2].map((idx) => (
               <div
                 key={idx}
                 ref={(el) => {
@@ -544,8 +708,8 @@ export default function App() {
       {/* ==================================================
           STATES 3 & 4: NAVIGATION & ARRIVED HUD
           ================================================== */}
-      {(phase === 'nav' || phase === 'arrived') && (
-        <section className="hud-layer" aria-label="Store navigation controls">
+      {(phase === 'nav' || phase === 'arrived') && selectedProduct && (
+        <section className="hud-layer" aria-label="Room navigation controls">
           <div>
             <div className="hud-top-row">
               <div className="nav-banner glass-panel">
@@ -553,20 +717,13 @@ export default function App() {
                   {renderDirectionIcon(phase, instruction.direction)}
                 </div>
                 <div className="nav-banner-text">
-                  <div className="nav-headline">
-                    {phase === 'arrived'
-                      ? `Arrived at ${selectedProduct.rack}`
-                      : instruction.headline}
-                  </div>
-                  <div className="nav-subline">
-                    {phase === 'arrived'
-                      ? `${selectedProduct.shelf} · ${selectedProduct.slot} · ₹${selectedProduct.price}`
-                      : instruction.detail}
-                  </div>
+                  <div className="nav-headline">{instruction.headline}</div>
+                  <div className="nav-subline">{instruction.detail}</div>
                 </div>
               </div>
 
               <MiniMap
+                mapData={activeMap}
                 currentNodeId={currentNodeId}
                 path={path}
                 headingYaw={headingYaw}
@@ -588,7 +745,6 @@ export default function App() {
 
               {arOverlay && (
                 <button
-                  id="btn-cam-source"
                   type="button"
                   className="btn-ghost-toggle"
                   onClick={() => setUseDemoRoom((prev) => !prev)}
@@ -597,6 +753,15 @@ export default function App() {
                   <span>{useDemoRoom ? 'Demo BG' : 'Live Cam'}</span>
                 </button>
               )}
+
+              <button
+                type="button"
+                className="btn-ghost-toggle"
+                onClick={() => setPhase('map')}
+              >
+                <MapIcon size={14} />
+                <span>Edit Map</span>
+              </button>
 
               <button
                 id="btn-recenter"
@@ -615,13 +780,21 @@ export default function App() {
                 onClick={handleBackToSearch}
               >
                 <SearchIcon size={14} />
-                <span>Change Item</span>
+                <span>Items</span>
               </button>
             </div>
+
+            {/* Real-room captured reference photo card on arrival */}
+            {phase === 'arrived' && referencePhoto && (
+              <div className="ref-photo-card glass-panel">
+                <img src={referencePhoto} alt={`Reference photo for ${selectedProduct.name}`} />
+                <span>Real Room Ref</span>
+              </div>
+            )}
           </div>
 
           {phase === 'nav' && (
-            <div className="drag-hint">Drag anywhere to look around · Tap map nodes</div>
+            <div className="drag-hint">Drag to look around · Tap map dots to jump</div>
           )}
 
           {/* Bottom Dock */}
@@ -630,7 +803,7 @@ export default function App() {
               <div>
                 <div className="dock-item-name">{selectedProduct.name}</div>
                 <div className="dock-item-loc">
-                  {currentNode.shortLabel} → {selectedProduct.aisle} · {selectedProduct.rack} · {selectedProduct.slot}
+                  {currentNode.shortLabel} → {selectedFurn ? selectedFurn.label : destNode?.shortLabel} · {selectedProduct.shelf}
                 </div>
               </div>
 
@@ -646,12 +819,11 @@ export default function App() {
               </div>
             </div>
 
-            {/* State 4: Inventory Check Panel */}
             {phase === 'arrived' && inventoryCheckOpen && (
               <div className="inventory-panel">
                 <div className="inventory-top">
                   <span className="inventory-label">
-                    Vision found {selectedProduct.visionPredicted} units — OK or Edit count?
+                    Vision found {selectedProduct.visionPredicted ?? selectedProduct.stock ?? 1} units — OK or Edit?
                   </span>
                   <span className="inventory-conf">96% conf</span>
                 </div>
@@ -663,7 +835,7 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="inventory-controls">
-                    <div className="stepper-group" aria-label="Adjust shelf count">
+                    <div className="stepper-group">
                       <button
                         type="button"
                         className="stepper-btn"
@@ -690,7 +862,7 @@ export default function App() {
                         className="btn-mini btn-mini-ok"
                         onClick={() => handleConfirmInventory('ok')}
                       >
-                        OK ({selectedProduct.visionPredicted})
+                        OK ({selectedProduct.visionPredicted ?? selectedProduct.stock ?? 1})
                       </button>
                       <button
                         id="btn-inv-override"
@@ -706,7 +878,6 @@ export default function App() {
               </div>
             )}
 
-            {/* Controls for Nav vs Arrived */}
             {phase === 'nav' ? (
               <div className="dock-controls">
                 <button
@@ -723,10 +894,11 @@ export default function App() {
                   id="btn-next-step"
                   type="button"
                   className="btn-primary"
+                  disabled={path.length <= 1}
                   onClick={handleNextStep}
                 >
                   <span>
-                    {pathIndex === path.length - 2 ? 'Arrive at Rack' : 'Next Step'}
+                    {pathIndex === path.length - 2 ? 'Arrive at Spot' : 'Next Step'}
                   </span>
                   <ChevronRightIcon size={17} />
                 </button>
@@ -743,7 +915,7 @@ export default function App() {
                   }}
                 >
                   <ClipboardCheckIcon size={16} />
-                  <span>{inventoryCheckOpen ? 'Hide Check' : 'Inventory Check'}</span>
+                  <span>{inventoryCheckOpen ? 'Hide Check' : 'Check Count'}</span>
                 </button>
                 <button
                   id="btn-found-it"
@@ -761,7 +933,7 @@ export default function App() {
       )}
 
       {/* Found Confirmation Modal */}
-      {foundModalOpen && (
+      {foundModalOpen && selectedProduct && (
         <div className="found-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="found-modal-title">
           <div className="found-modal glass-panel">
             <div className="found-icon-ring">
@@ -769,24 +941,13 @@ export default function App() {
             </div>
             <h2 id="found-modal-title" className="found-title">Item Located!</h2>
             <p className="found-desc">
-              {selectedProduct.name} (₹{selectedProduct.price}) confirmed at{' '}
-              {selectedProduct.aisle}, {selectedProduct.rack}, {selectedProduct.slot}.
+              {selectedProduct.name} found at {selectedFurn ? selectedFurn.label : destNode?.label} ({selectedProduct.shelf}).
             </p>
-            <button
-              id="btn-find-another"
-              type="button"
-              className="btn-primary"
-              onClick={handleBackToSearch}
-            >
-              Find Another Product
+            <button id="btn-find-another" type="button" className="btn-primary" onClick={handleBackToSearch}>
+              Find Another Item
             </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              style={{ width: '100%' }}
-              onClick={() => setFoundModalOpen(false)}
-            >
-              Stay at {selectedProduct.rack}
+            <button type="button" className="btn-secondary" style={{ width: '100%' }} onClick={() => setFoundModalOpen(false)}>
+              Stay Here
             </button>
           </div>
         </div>
