@@ -19,6 +19,7 @@ import VirtualStoreScene from './components/VirtualStoreScene';
 import CameraBackdrop from './components/CameraBackdrop';
 import MiniMap from './components/MiniMap';
 import RoomMapper from './components/RoomMapper';
+import WalkMapper from './components/WalkMapper';
 import {
   SearchIcon,
   ArrowUpIcon,
@@ -378,8 +379,8 @@ export default function App() {
         onStatusChange={handleCameraStatus}
       />
 
-      {/* Dynamic Three.js Scene (hidden only while editing 2D blueprint to keep mobile smooth) */}
-      {phase !== 'map' && (
+      {/* Dynamic Three.js Scene (hidden while mapping so mobile camera & UI stay smooth) */}
+      {phase !== 'map' && phase !== 'walk' && (
         <VirtualStoreScene
           mapData={activeMap}
           phase={phase}
@@ -393,6 +394,34 @@ export default function App() {
           onHeadingChange={setHeadingYaw}
           onTargetBoxUpdate={handleTargetBoxUpdate}
           onInventoryBoxesUpdate={handleInventoryBoxesUpdate}
+        />
+      )}
+
+      {/* =======================================
+          WALK & CAPTURE: EASY CAMERA HOUSE MAP
+          ======================================= */}
+      {phase === 'walk' && (
+        <WalkMapper
+          existingMapName="My House"
+          onCancel={() => setPhase('welcome')}
+          onComplete={(newMap) => {
+            setUserMaps((prev) => [newMap, ...prev]);
+            setActiveMapId(newMap.id);
+            const startId = getStartNode(newMap).id;
+            setCurrentNodeId(startId);
+            if (newMap.products?.length > 0) {
+              const target = newMap.products[0];
+              setSelectedProductId(target.id);
+              const nextPath = findShortestPath(newMap, startId, target.nodeId);
+              setPath(nextPath);
+              setPathIndex(0);
+              setPhase(nextPath.length <= 1 && startId === target.nodeId ? 'arrived' : 'nav');
+            } else {
+              setPath([startId]);
+              setPathIndex(0);
+              setPhase('welcome');
+            }
+          }}
         />
       )}
 
@@ -464,9 +493,26 @@ export default function App() {
                 onClick={() => setPhase('map')}
               >
                 <MapIcon size={15} />
-                <span>Map House</span>
+                <span>Edit 2D</span>
               </button>
             </div>
+
+            {/* Quick Easy Camera Walk Banner */}
+            <button
+              id="btn-walk-map"
+              type="button"
+              className="walk-hero-btn"
+              onClick={() => setPhase('walk')}
+            >
+              <span className="walk-hero-icon" aria-hidden="true">
+                <CameraIcon size={18} />
+              </span>
+              <span className="walk-hero-text">
+                <strong>Walk & Map with Camera</strong>
+                <small>Start at door → walk & snap spots automatically</small>
+              </span>
+              <ChevronRightIcon size={17} />
+            </button>
 
             {/* Quick Start New Empty Room */}
             <div className="search-box">
